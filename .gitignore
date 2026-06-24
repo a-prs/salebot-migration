@@ -1,0 +1,31 @@
+# Секреты и окружение — НИКОГДА в репо
+.env
+.env.*
+*.env
+secrets/
+*.token
+*.key
+*.pem
+credentials*
+
+# Базы данных и логи
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# Данные воронок (могут содержать file_id/персональные данные)
+*.csv
+funnel-*.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Прочий мусор
+bun/
+.DS_Store
