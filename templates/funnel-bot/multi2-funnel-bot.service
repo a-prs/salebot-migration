@@ -1,0 +1,21 @@
+[Unit]
+Description=Funnel Bot (SaleBot migration) — Telegram воронки Андрея
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=office
+Group=office
+WorkingDirectory=/home/office/multi2/apps/funnel-bot
+ExecStart=/home/office/multi2/apps/funnel-bot/.venv/bin/python /home/office/multi2/apps/funnel-bot/bot.py
+Restart=always
+RestartSec=3
+# лог туда же, куда писал nohup
+StandardOutput=append:/home/office/multi2/apps/funnel-bot/bot.log
+StandardError=append:/home/office/multi2/apps/funnel-bot/bot.log
+# не даём logind убить сервис при закрытии пользовательских сессий
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

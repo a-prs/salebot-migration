@@ -76,6 +76,8 @@ class FunnelEngine:
         self._triggers: dict[str, Block] = {}            # общий (диагностика/fallback)
         self._triggers_by_bot: dict[str, dict] = {}      # bot_name -> {trigger: Block}
         self._bots: dict[str, "Bot"] = {}                # bot_name -> aiogram Bot instance
+        self._channel_gates: dict[str, dict] = {}        # callback (на кнопке) -> gate
+        self._gate_delivery: dict[str, tuple] = {}       # start_tag (в боте) -> (callback, gate)
 
     def load(self) -> None:
         """Загрузить воронку (вызвать при старте)."""
@@ -107,10 +109,28 @@ class FunnelEngine:
         # Сохраняем raw layout кнопок (line/index_in_line) для правильной группировки строк
         self._load_raw_button_layout()
 
+        # Канал-гейты (кнопка под постом → проверка подписки → редирект/алерт),
+        # заданные вне графа воронок SaleBot — из channel_gates.json рядом с движком.
+        gates_path = Path(__file__).parent / "channel_gates.json"
+        if gates_path.exists():
+            try:
+                self._channel_gates = json.loads(gates_path.read_text(encoding="utf-8"))
+                # start_tag (payload deep-link в боте) → gate. ВАЖНО: start_tag
+                # ОБЯЗАН отличаться от callback кнопки, иначе конфликт обработки.
+                for cb, g in self._channel_gates.items():
+                    st = g.get("start_tag")
+                    if st:
+                        if st == cb:
+                            logger.error("gate %r: start_tag совпадает с callback — недопустимо!", cb)
+                        self._gate_delivery[st] = (cb, g)
+            except Exception as e:
+                logger.error("Не удалось прочитать channel_gates.json: %s", e)
+
         logger.info(
-            "Funnel loaded: %d blocks; triggers per bot: %s",
+            "Funnel loaded: %d blocks; triggers per bot: %s; channel-gates: %s",
             len(self._blocks),
             {b: len(t) for b, t in self._triggers_by_bot.items()},
+            list(self._channel_gates.keys()),
         )
 
     def _trigger_for(self, bot_name: str, trigger: str) -> Optional[Block]:
@@ -161,6 +181,13 @@ class FunnelEngine:
         user_meta: Optional[dict] = None,
     ) -> bool:
         """Обработать текстовый триггер (кодовое слово). Возвращает True если обработан."""
+        # Канал-гейт: /start <start_tag> после редиректа из канала → выдача ссылки
+        gd = self._gate_delivery.get(trigger)
+        if gd is not None:
+            cb, gate = gd
+            await db.set_user_state(bot_name, tg_user_id, name=user_name)
+            await self._deliver_gate(bot_name, tg_user_id, cb, gate)
+            return True
         block = self._trigger_for(bot_name, trigger)
         if block is None:
             return False
@@ -175,11 +202,62 @@ class FunnelEngine:
     ) -> None:
         """Обработать нажатие inline-кнопки (в т.ч. под постом канала).
         cq — объект CallbackQuery (нужен для алерта подписки и redirect-в-бота)."""
+        # 1) Канал-гейт (вне графа воронок): проверка подписки → редирект/алерт
+        gate = self._channel_gates.get(callback_data)
+        if gate is not None:
+            await self._handle_channel_gate(bot_name, tg_user_id, callback_data, gate, cq)
+            return
+        # 2) Обычный триггер из графа воронки
         block = self._trigger_for(bot_name, callback_data)
         if block is None:
             logger.debug("No block for callback %r (bot=%s)", callback_data, bot_name)
             return
         await self._execute_chain(bot_name, tg_user_id, block.id, depth=0, cq=cq, user_meta=user_meta)
+
+    async def _handle_channel_gate(
+        self, bot_name: str, tg_user_id: int, callback_data: str, gate: dict, cq
+    ) -> None:
+        """Канал-гейт: проверяем подписку на канал → подписан: редирект по ссылке;
+        не подписан: всплывающий алерт. Задаётся в channel_gates.json."""
+        if cq is None:
+            logger.warning("channel-gate %r без CallbackQuery", callback_data)
+            return
+        bot = self._get_bot(bot_name)
+        channel_id = gate["channel_id"]
+        try:
+            member = await bot.get_chat_member(chat_id=channel_id, user_id=tg_user_id)
+            status = str(getattr(member.status, "value", member.status))
+        except Exception as e:
+            logger.warning("gate %r: get_chat_member failed user=%s: %s — считаем left",
+                           callback_data, tg_user_id, e)
+            status = "left"
+        subscribed = status in ("member", "creator", "administrator", "restricted")
+        logger.info("channel-gate %r user=%s status=%s subscribed=%s",
+                    callback_data, tg_user_id, status, subscribed)
+        try:
+            if subscribed:
+                # Telegram разрешает answerCallbackQuery(url=...) ТОЛЬКО на t.me/<свой_бот>?start=...
+                # (внешний URL → URL_INVALID). Кидаем в бота, он отдаст ссылку в _deliver_gate.
+                await cq.answer(url=gate["bot_deeplink"])
+            else:
+                await cq.answer(text=gate.get("alert_text") or " ", show_alert=True)
+        except Exception as e:
+            logger.warning("gate %r cq.answer failed user=%s: %s", callback_data, tg_user_id, e)
+
+    async def _deliver_gate(self, bot_name: str, tg_user_id: int, callback_data: str, gate: dict) -> None:
+        """Выдача после редиректа из канала в бота (/start <callback>): сообщение
+        с кнопкой-ссылкой на лид-магнит. Юзер уже подтверждён подписчиком на кнопке."""
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        bot = self._get_bot(bot_name)
+        text = gate.get("delivery_text") or "Готово! Забирай:"
+        url = gate["redirect_url"]
+        btn = gate.get("delivery_button") or "Забрать 🔥"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn, url=url)]])
+        try:
+            await bot.send_message(tg_user_id, text, reply_markup=kb)
+            logger.info("gate %r delivered to user=%s (%s)", callback_data, tg_user_id, url)
+        except Exception as e:
+            logger.warning("gate %r deliver failed user=%s: %s", callback_data, tg_user_id, e)
 
     async def execute_block_direct(self, bot_name: str, tg_user_id: int, block_id: int) -> None:
         """Прямой вызов блока (из scheduler)."""
@@ -654,11 +732,11 @@ def _clean_salebot_text(text: str) -> str:
     text = re.sub(r"#\{[^}]+\}", "", text)
     # #{none}
     text = text.replace("#{none}", "")
-    # SaleBot экранировал спецсимволы для MarkdownV2 (\. \! \- \( ) и т.п.).
-    # Мы шлём в обычном Markdown — снимаем обратный слэш ТОЛЬКО перед символами,
-    # которые в legacy Markdown не спец. НЕ трогаем * _ ` [ ] (там \ осмыслен)
-    # и не трогаем ссылки (в URL обратных слэшей нет — там прямые /).
-    text = re.sub(r"\\([.!()#+=|{}~>\-])", r"\1", text)
+    # SaleBot экранировал спецсимволы для MarkdownV2 (\. \! \? \- \( ) и т.п.).
+    # Мы шлём в обычном Markdown — снимаем обратный слэш перед ЛЮБЫМ знаком
+    # пунктуации, КРОМЕ markdown-разметки * _ ` [ ] (там \ осмыслен).
+    # Буквы/цифры/пробелы не трогаем (\n остаётся), ссылки целы (в URL нет \).
+    text = re.sub(r"\\([^\w\s*_`\[\]])", r"\1", text)
     # Лишние пробелы/переносы
     text = text.strip()
     return text

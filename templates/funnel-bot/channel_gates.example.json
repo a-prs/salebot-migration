@@ -1,0 +1,14 @@
+{
+  "__comment__": "Пример канал-гейта: кнопка под постом канала → проверка подписки → редирект/алерт. Скопируй в channel_gates.json и заполни своими данными. ВАЖНО: start_tag ОБЯЗАН отличаться от ключа-callback, иначе конфликт обработки.",
+  "mycallback": {
+    "bot": "your_bot_name",
+    "channel_id": -1001234567890,
+    "channel_title": "Мой канал (@your_channel)",
+    "start_tag": "gomycallback",
+    "bot_deeplink": "https://t.me/your_bot?start=gomycallback",
+    "redirect_url": "https://your-landing.example/page",
+    "delivery_text": "Готово! Держи обещанную ссылку 👇",
+    "delivery_button": "🔥 ЗАБРАТЬ 🔥",
+    "alert_text": "Упс! Материал доступен только подписчикам.\n\nЧтобы его получить:\n1.  Подпишись на канал 👇\n2.  Нажми на кнопку снова"
+  }
+}

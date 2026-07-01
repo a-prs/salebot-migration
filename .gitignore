@@ -19,6 +19,8 @@ credentials*
 # Данные воронок (могут содержать file_id/персональные данные)
 *.csv
 funnel-*.json
+# Боевой конфиг канал-гейтов (id каналов, ссылки) — в репо только .example
+channel_gates.json
 
 # Python
 __pycache__/
